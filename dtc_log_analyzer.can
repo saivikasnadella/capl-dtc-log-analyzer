@@ -1,0 +1,209 @@
+/*
+  DTC and Error Frame Log Analyzer (DBC-independent)
+  -----------------------------------------------------
+  CAPL script for Vector CANoe that monitors CAN bus traffic for:
+    - Bus-level error frames
+    - UDS DTC report responses (SID 0x59, response to ReadDTCInformation)
+
+  Designed to work in ANY CANoe workspace regardless of which DBC is
+  loaded. It does not reference any DBC-defined signal or message name -
+  it works entirely from raw CAN IDs and UDS byte-level parsing, using
+  the standard UDS physical response addressing convention (0x7E8-0x7EF).
+
+  If your project uses a non-standard UDS addressing scheme, adjust
+  gUdsRespIdMin / gUdsRespIdMax below - that is the only place this
+  script assumes anything about the network.
+
+  Results are written to a CSV file for offline review.
+
+  Includes a demo injection routine (triggered by 's') simulating DTC
+  responses from 3 ECUs, since this is meant to be runnable standalone.
+
+  DTC codes and descriptions below are fabricated for demonstration
+  purposes only - not tied to any real vehicle or program.
+
+  Author: Sai Vikas Nadella
+*/
+
+variables
+{
+  dword gLogFile;
+  int gDtcCount = 0;
+  int gErrorCount = 0;
+
+  // Standard UDS physical response range. Change these two values
+  // if your project's ECUs respond outside the standard 0x7E8-0x7EF
+  // convention (e.g., extended addressing, functional addressing,
+  // or a project-specific scheme).
+  const long gUdsRespIdMin = 0x7E8;
+  const long gUdsRespIdMax = 0x7EF;
+}
+
+/************************************************************
+  ECU NAME RESOLUTION
+  Since this script does not depend on any specific DBC, ECU
+  names are derived generically from the response ID itself.
+  If you want real node names, you can extend this function to
+  query your loaded DBC via GetMsgName()/database functions -
+  left generic here so the script has zero DBC dependency.
+************************************************************/
+
+char gEcuNameBuf[32];
+char* getEcuName(long canId)
+{
+  snprintf(gEcuNameBuf, elcount(gEcuNameBuf), "ECU_0x%X", canId);
+  return gEcuNameBuf;
+}
+
+/************************************************************
+  DTC DESCRIPTION LOOKUP
+  Fabricated example table - swap in real definitions if you
+  have a project-specific DTC dictionary you're allowed to use.
+************************************************************/
+
+char gDtcDescBuf[96];
+char* getDtcDescription(byte b1, byte b2, byte b3)
+{
+  dword code;
+  code = (dword)b1 << 16 | (dword)b2 << 8 | b3;
+
+  switch (code)
+  {
+    case 0x012345: strncpy(gDtcDescBuf, "Example: Sensor signal out of range", elcount(gDtcDescBuf)); break;
+    case 0x023456: strncpy(gDtcDescBuf, "Example: Communication timeout with subsystem", elcount(gDtcDescBuf)); break;
+    case 0x034567: strncpy(gDtcDescBuf, "Example: Actuator circuit open", elcount(gDtcDescBuf)); break;
+    case 0x045678: strncpy(gDtcDescBuf, "Example: Voltage below threshold", elcount(gDtcDescBuf)); break;
+    default:       strncpy(gDtcDescBuf, "Unknown DTC - not in lookup table", elcount(gDtcDescBuf)); break;
+  }
+  return gDtcDescBuf;
+}
+
+/************************************************************
+  CSV LOGGING HELPERS
+************************************************************/
+
+void writeCsvHeader()
+{
+  writeFileLine(gLogFile, "Timestamp,Type,ECU,DTC_Code,Description");
+}
+
+void logDtcRow(dword ts, long canId, byte b1, byte b2, byte b3)
+{
+  char line[256];
+  char* ecuName;
+  char* dtcDesc;
+
+  ecuName = getEcuName(canId);
+  dtcDesc = getDtcDescription(b1, b2, b3);
+
+  snprintf(line, elcount(line), "%d,DTC,%s,%02X%02X%02X,%s",
+           ts, ecuName, b1, b2, b3, dtcDesc);
+  writeFileLine(gLogFile, line);
+
+  gDtcCount++;
+  write("[DTC] %s reported %02X%02X%02X - %s", ecuName, b1, b2, b3, dtcDesc);
+}
+
+void logErrorFrameRow(dword ts)
+{
+  char line[128];
+  snprintf(line, elcount(line), "%d,BUS_ERROR,,,CAN error frame detected", ts);
+  writeFileLine(gLogFile, line);
+
+  gErrorCount++;
+  write("[ERR] Bus error frame at t=%d", ts);
+}
+
+/************************************************************
+  EVENT HANDLERS
+************************************************************/
+
+on errorFrame
+{
+  logErrorFrameRow(timeNow());
+}
+
+// Wildcard handler: catches every message on the bus, regardless of
+// which DBC (if any) is loaded in the workspace. This is what makes
+// the script DBC-independent - it never references a symbolic
+// message or signal name.
+on message *
+{
+  if (this.id >= gUdsRespIdMin && this.id <= gUdsRespIdMax)
+  {
+    if (this.dlc >= 6 && this.byte(1) == 0x59)
+    {
+      logDtcRow(timeNow(), this.id, this.byte(3), this.byte(4), this.byte(5));
+    }
+  }
+}
+
+/************************************************************
+  DEMO TRAFFIC INJECTION
+  Simulates DTC responses from 3 ECUs within the standard UDS
+  response range, so this script is demonstrable without a
+  real log file or vehicle connection.
+  Press 's' to fire the demo sequence.
+************************************************************/
+
+message 0x7E8 demoMsg1;
+message 0x7E9 demoMsg2;
+message 0x7EA demoMsg3;
+
+on key 's'
+{
+  write("[Demo] Injecting simulated DTC reports from 3 ECUs...");
+
+  demoMsg1.dlc = 8;
+  demoMsg1.byte(0) = 0x06;
+  demoMsg1.byte(1) = 0x59;
+  demoMsg1.byte(2) = 0x02;
+  demoMsg1.byte(3) = 0x01;
+  demoMsg1.byte(4) = 0x23;
+  demoMsg1.byte(5) = 0x45;
+  demoMsg1.byte(6) = 0x08;
+  output(demoMsg1);
+
+  demoMsg2.dlc = 8;
+  demoMsg2.byte(0) = 0x06;
+  demoMsg2.byte(1) = 0x59;
+  demoMsg2.byte(2) = 0x02;
+  demoMsg2.byte(3) = 0x02;
+  demoMsg2.byte(4) = 0x34;
+  demoMsg2.byte(5) = 0x56;
+  demoMsg2.byte(6) = 0x08;
+  output(demoMsg2);
+
+  demoMsg3.dlc = 8;
+  demoMsg3.byte(0) = 0x06;
+  demoMsg3.byte(1) = 0x59;
+  demoMsg3.byte(2) = 0x02;
+  demoMsg3.byte(3) = 0x03;
+  demoMsg3.byte(4) = 0x45;
+  demoMsg3.byte(5) = 0x67;
+  demoMsg3.byte(6) = 0x08;
+  output(demoMsg3);
+}
+
+/************************************************************
+  LIFECYCLE
+************************************************************/
+
+on start
+{
+  gLogFile = openFileWrite("dtc_error_log.csv");
+  writeCsvHeader();
+
+  write("=================================================");
+  write(" DTC / Error Frame Log Analyzer running (DBC-independent).");
+  write(" Watching UDS response range 0x%X-0x%X for DTC reports.", gUdsRespIdMin, gUdsRespIdMax);
+  write(" Press 's' to inject simulated DTC traffic for demo.");
+  write(" Output: dtc_error_log.csv");
+  write("=================================================");
+}
+
+on stopMeasurement
+{
+  write("[Summary] %d DTC(s) logged, %d error frame(s) logged.", gDtcCount, gErrorCount);
+  closeFile(gLogFile);
+}
